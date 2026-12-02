@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
@@ -128,15 +129,20 @@ def buscar(carpetas: Iterable[Path], umbral: int | None,
     rutas = recolectar(carpetas)
     fotos: list[Foto] = []
     errores: list[str] = []
-    for i, r in enumerate(rutas):
-        if cancelado and cancelado():
-            return [], errores
-        if avance and i % 10 == 0:
-            avance(i, len(rutas), str(r))
-        try:
-            fotos.append(leer(r, con_huella=umbral is not None))
-        except Exception:
-            errores.append(str(r))
+    # Pillow suelta el GIL al decodificar: leer varias fotos a la vez usa todos los núcleos
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as hilos:
+        pendientes = [hilos.submit(leer, r, umbral is not None) for r in rutas]
+        for i, (r, p) in enumerate(zip(rutas, pendientes)):
+            if cancelado and cancelado():
+                for q in pendientes:
+                    q.cancel()
+                return [], errores
+            if avance and i % 10 == 0:
+                avance(i, len(rutas), str(r))
+            try:
+                fotos.append(p.result())
+            except Exception:
+                errores.append(str(r))
     if avance:
         avance(len(rutas), len(rutas), "Comparando…")
     return agrupar(fotos, umbral), errores

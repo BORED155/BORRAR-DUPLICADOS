@@ -7,7 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import QSettings, QSize, QStandardPaths, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFrame, QGroupBox, QHBoxLayout, QLabel,
-                               QListWidget, QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+                               QListWidget, QMainWindow, QMessageBox, QProgressBar, QProgressDialog, QPushButton, QScrollArea,
                                QVBoxLayout, QWidget)
 
 from .. import nucleo
@@ -56,15 +56,19 @@ class Buscador(QThread):
 
     def run(self):
         grupos, errores = nucleo.buscar(self.carpetas, self.umbral, self.avance.emit, lambda: self.cancelar)
+        from concurrent.futures import ThreadPoolExecutor
         minis: dict[Path, QImage] = {}
-        total = sum(len(g) for g in grupos)
-        for g in grupos:
-            for f in g:
+        rutas = [f.ruta for g in grupos for f in g]
+        with ThreadPoolExecutor(8) as hilos:
+            pendientes = [hilos.submit(miniatura, r) for r in rutas]
+            for r, p in zip(rutas, pendientes):
                 if self.cancelar:
+                    for q in pendientes:
+                        q.cancel()
                     return self.listo.emit([], errores, {})
                 if len(minis) % 10 == 0:
-                    self.avance.emit(len(minis), total, "Preparando miniaturas…")
-                minis[f.ruta] = miniatura(f.ruta)
+                    self.avance.emit(len(minis), len(rutas), "Preparando miniaturas…")
+                minis[r] = p.result()
         self.listo.emit(grupos, errores, minis)
 
 
@@ -190,13 +194,22 @@ class Ventana(QMainWindow):
         abajo = QHBoxLayout()
         self.resumen = QLabel("")
         abajo.addWidget(self.resumen, 1)
+        b = QPushButton("Marcar recomendadas")
+        b.setToolTip("Vuelve a marcar lo que el programa sugirió borrar: todas menos la de mejor calidad de cada grupo")
+        b.clicked.connect(lambda: [t.chk.setChecked(not t.property("conservar")) for t in self.tarjetas])
+        abajo.addWidget(b)
         b = QPushButton("Desmarcar todo")
         b.clicked.connect(lambda: [t.chk.setChecked(False) for t in self.tarjetas])
         abajo.addWidget(b)
         self.btn_borrar = QPushButton("Mandar a la papelera")
         self.btn_borrar.setObjectName("peligro")
-        self.btn_borrar.clicked.connect(self._borrar)
+        self.btn_borrar.clicked.connect(lambda: self._borrar(False))
         abajo.addWidget(self.btn_borrar)
+        self.btn_eliminar = QPushButton("Eliminar definitivamente")
+        self.btn_eliminar.setObjectName("peligro")
+        self.btn_eliminar.setToolTip("Borra las fotos marcadas sin pasar por la papelera: no se pueden recuperar")
+        self.btn_eliminar.clicked.connect(lambda: self._borrar(True))
+        abajo.addWidget(self.btn_eliminar)
         raiz.addLayout(abajo)
         self._resumir()
 
@@ -276,37 +289,59 @@ class Ventana(QMainWindow):
         self.resumen.setText(f"Marcadas: {len(marcadas)} foto(s) · {tamano_legible(peso)}" if marcadas else
                              ("Nada marcado." if self.tarjetas else ""))
         self.btn_borrar.setEnabled(bool(marcadas) and self.buscador is None)
+        self.btn_eliminar.setEnabled(self.btn_borrar.isEnabled())
 
     # --- papelera ---------------------------------------------------------------------
 
-    def _borrar(self):
+    def _borrar(self, definitivo: bool):
         marcadas = [t for t in self.tarjetas if t.chk.isChecked()]
         if not marcadas:
             return
         sin_copia = [c for c in self.cajas if all(t.chk.isChecked() for t in c.findChildren(Tarjeta))]
         aviso = (f"\n\n⚠ En {len(sin_copia)} grupo(s) marcaste TODAS las fotos: no quedará ninguna copia."
                  if sin_copia else "")
-        if QMessageBox.question(self, NOMBRE_APP, f"¿Mandar {len(marcadas)} foto(s) a la papelera?\n"
-                                "Podrás recuperarlas desde la papelera." + aviso) != QMessageBox.Yes:
+        accion = "Eliminando definitivamente" if definitivo else "Mandando a la papelera"
+        if definitivo:
+            pregunta = (f"¿ELIMINAR DEFINITIVAMENTE {len(marcadas)} foto(s)?\n"
+                        "No pasarán por la papelera y NO se podrán recuperar." + aviso)
+            # por defecto "No": un Enter distraído no debe borrar para siempre
+            ok = QMessageBox.warning(self, NOMBRE_APP, pregunta, QMessageBox.Yes | QMessageBox.No,
+                                     QMessageBox.No) == QMessageBox.Yes
+        else:
+            ok = QMessageBox.question(self, NOMBRE_APP, f"¿Mandar {len(marcadas)} foto(s) a la papelera?\n"
+                                      "Podrás recuperarlas desde la papelera." + aviso) == QMessageBox.Yes
+        if not ok:
             return
         from PySide6.QtCore import QFile
-        fallidas = []
-        for t in marcadas:
-            if QFile.moveToTrash(str(t.foto.ruta)):
+        from PySide6.QtWidgets import QApplication
+        progreso = QProgressDialog(f"{accion}…", "Detener", 0, len(marcadas), self)
+        progreso.setWindowTitle(NOMBRE_APP)
+        progreso.setWindowModality(Qt.WindowModal)
+        progreso.setMinimumDuration(0)
+        fallidas, movidas = [], 0
+        for i, t in enumerate(marcadas):
+            if progreso.wasCanceled():
+                break
+            progreso.setLabelText(f"{accion} {i + 1} de {len(marcadas)}:\n{t.foto.ruta.name}")
+            progreso.setValue(i)
+            QApplication.processEvents()  # que la ventana siga respondiendo (en USB cada foto tarda)
+            if QFile.remove(str(t.foto.ruta)) if definitivo else QFile.moveToTrash(str(t.foto.ruta)):
+                movidas += 1
                 t.deleteLater()
                 self.tarjetas.remove(t)
             else:
                 fallidas.append(t.foto.ruta.name)
+        progreso.close()
         for c in list(self.cajas):  # grupos que ya no tienen nada que comparar
             if sum(1 for t in self.tarjetas if t.parent() is c) < 2:
                 for t in [t for t in self.tarjetas if t.parent() is c]:
                     self.tarjetas.remove(t)
                 c.deleteLater()
                 self.cajas.remove(c)
-        movidas = len(marcadas) - len(fallidas)
-        self.estado.setText(f"{movidas} foto(s) enviadas a la papelera.")
+        hecho = "eliminadas definitivamente" if definitivo else "enviadas a la papelera"
+        self.estado.setText(f"{movidas} foto(s) {hecho}.")
         if fallidas:
-            QMessageBox.warning(self, NOMBRE_APP, f"No se pudieron mandar a la papelera {len(fallidas)} archivo(s):\n"
+            QMessageBox.warning(self, NOMBRE_APP, f"No se pudieron borrar {len(fallidas)} archivo(s):\n"
                                 + "\n".join(fallidas[:10]) + ("\n…" if len(fallidas) > 10 else ""))
         self._resumir()
 
